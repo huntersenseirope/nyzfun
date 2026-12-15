@@ -1,0 +1,102 @@
+package models
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// SharedPaymentIntent stores the peer-shared payment intent for a business
+// order exactly once, outside any tenant-scoped mirror row.
+//
+// In multi-tenant hosting, buyer/vendor order rows are projections of the same
+// commercial order. Fields that represent the shared payment route itself
+// (predicted managed escrow address, buyer refund target, pending monitored-payment
+// metadata) belong to the business order, not to any single tenant mirror.
+//
+// The row is intentionally tenant-less and keyed only by OrderID so both
+// mirrors can converge on the same funding contract without copying state from
+// sibling order rows.
+type SharedPaymentIntent struct {
+	OrderID OrderID `gorm:"primaryKey;column:order_id"`
+
+	PaymentAddress string `gorm:"column:payment_address;type:text"`
+	RefundAddress  string `gorm:"column:refund_address;type:text"`
+
+	// ModeratorPeerID / StorePolicyRevision snapshot the store policy decision
+	// used when the payment intent was provisioned. They belong on the shared
+	// intent rather than listing snapshots or legacy chain-specific pending JSON.
+	ModeratorPeerID     string `gorm:"column:moderator_peer_id;type:text"`
+	StorePolicyRevision uint64 `gorm:"column:store_policy_revision;not null;default:0"`
+
+	// PendingPaymentInfo currently stores managed escrow monitored-payment metadata using
+	// the same discriminator-based JSON format as Order.PendingPaymentInfo.
+	// Keeping the wire format aligned lets the projection be future-extended to
+	// other payment rails without another schema hop.
+	PendingPaymentInfo []byte `gorm:"column:pending_payment_info"`
+
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// SetPendingManagedEscrowInfo stores managed escrow payment info in PendingPaymentInfo.
+func (s *SharedPaymentIntent) SetPendingManagedEscrowInfo(info *PendingManagedEscrowInfo) error {
+	if s == nil {
+		return fmt.Errorf("shared payment intent is nil")
+	}
+	if info == nil {
+		s.PendingPaymentInfo = nil
+		return nil
+	}
+	info.Type = pendingManagedEscrowType
+	data, err := json.Marshal(info)
+	if err != nil {
+		return fmt.Errorf("marshal shared pending managed escrow payment info: %w", err)
+	}
+	s.PendingPaymentInfo = data
+	return nil
+}
+
+// GetPendingManagedEscrowInfo loads managed escrow payment info from PendingPaymentInfo.
+func (s *SharedPaymentIntent) GetPendingManagedEscrowInfo() (*PendingManagedEscrowInfo, error) {
+	if s == nil {
+		return nil, nil
+	}
+	info, matches, err := decodePendingManagedEscrowInfo(s.PendingPaymentInfo)
+	if err != nil {
+		return nil, fmt.Errorf("unmarshal shared pending managed escrow payment info: %w", err)
+	}
+	if !matches {
+		return nil, nil
+	}
+	return info, nil
+}
+
+// HydrateOrder fills missing shared payment-route fields onto the order copy.
+// Existing order fields always win.
+func (s *SharedPaymentIntent) HydrateOrder(order *Order) error {
+	if s == nil || order == nil {
+		return nil
+	}
+	if strings.TrimSpace(order.PaymentAddress) == "" && strings.TrimSpace(s.PaymentAddress) != "" {
+		order.PaymentAddress = strings.TrimSpace(s.PaymentAddress)
+	}
+	if strings.TrimSpace(order.RefundAddress) == "" && strings.TrimSpace(s.RefundAddress) != "" {
+		order.RefundAddress = strings.TrimSpace(s.RefundAddress)
+	}
+	if info, err := s.GetPendingManagedEscrowInfo(); err != nil {
+		return err
+	} else if info != nil {
+		existing, err := order.GetPendingManagedEscrowInfo()
+		if err != nil {
+			return fmt.Errorf("read order pending managed escrow payment info: %w", err)
+		}
+		if existing == nil {
+			if err := order.SetPendingManagedEscrowInfo(info); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

@@ -1,0 +1,12 @@
+# 收费与付费服务文档已迁移
+
+这是为兼容旧链接保留的非规范性迁移提示。
+
+当前中文公共政策位于
+<https://docs.mobazha.org/zh/project/fees>。本仓库保存实现与发布证据，
+不再维护第二份项目级收费政策。
+
+
+---
+
+📡 daily picks: [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

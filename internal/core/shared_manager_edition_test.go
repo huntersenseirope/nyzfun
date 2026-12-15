@@ -1,0 +1,23 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+package core
+
+import (
+	"testing"
+
+	"github.com/mobazha/mobazha/internal/repo"
+	"github.com/mobazha/mobazha/pkg/edition"
+	"github.com/stretchr/testify/assert"
+)
+
+func TestConfiguredEditionNameUsesFailClosedDefault(t *testing.T) {
+	assert.Empty(t, configuredEditionName(nil))
+}
+
+func TestConfiguredEditionNameIgnoresUntrustedEnvironmentEscalation(t *testing.T) {
+	t.Setenv("MOBAZHA_EDITION", edition.FullName)
+	assert.Empty(t, configuredEditionName(nil))
+}
+
+func TestConfiguredEditionNamePrefersTrustedComposition(t *testing.T) {
+	assert.Equal(t, edition.FullName, configuredEditionName(&repo.Config{Edition: edition.FullName}))
+}

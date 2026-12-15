@@ -1,0 +1,49 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+package models
+
+import "time"
+
+// FiatProviderConfig stores the current non-secret provider configuration and
+// an immutable reference into PaymentProviderCredential.
+// Used in standalone mode where sellers supply their own API keys.
+// In SaaS mode, platform-level keys are in environment variables; only ReceivingAccount is used.
+type FiatProviderConfig struct {
+	TenantID   string `gorm:"column:tenant_id;primaryKey;default:''"`
+	ID         int    `gorm:"primaryKey;autoIncrement:false"`
+	ProviderID string `gorm:"column:provider_id;type:varchar(32);not null;uniqueIndex:idx_fiat_config_tenant_provider"`
+
+	AccountID           string `gorm:"column:account_id;type:varchar(255)"` // Stripe acct_xxx or PayPal merchant_xxx
+	PublicKey           string `gorm:"column:public_key;type:text"`
+	CredentialReference string `gorm:"column:credential_reference;type:varchar(255);not null;default:''"`
+
+	WebhookID                string `gorm:"column:webhook_id;type:varchar(255)"`
+	WebhookAutoConfigured    bool   `gorm:"column:webhook_auto_configured;default:false"`
+	ConfigurationGeneration  uint64 `gorm:"column:configuration_generation;not null;default:1"`
+	ConfigurationFingerprint string `gorm:"column:configuration_fingerprint;type:varchar(64);not null;default:''"`
+
+	IsActive  bool      `gorm:"column:is_active;default:false"`
+	CreatedAt time.Time `gorm:"autoCreateTime"`
+	UpdatedAt time.Time `gorm:"autoUpdateTime"`
+}
+
+func (FiatProviderConfig) TableName() string { return "fiat_provider_configs" }
+
+// ProcessedFiatEvent tracks webhook event IDs for idempotency deduplication.
+// Records are cleaned up after 7 days via a periodic job.
+type ProcessedFiatEvent struct {
+	TenantID    string    `gorm:"column:tenant_id;primaryKey;default:''"`
+	EventID     string    `gorm:"column:event_id;primaryKey;type:varchar(255)"`
+	ProviderID  string    `gorm:"column:provider_id;type:varchar(32);not null"`
+	ProcessedAt time.Time `gorm:"autoCreateTime"`
+}
+
+func (ProcessedFiatEvent) TableName() string { return "processed_fiat_events" }
+
+// FiatSettings is the per-node fiat payment configuration stored in NodeSettings.
+const SettingsKeyFiat = "fiat_settings"
+
+// FiatSettingsValue is serialized as JSON into NodeSettings.Value.
+type FiatSettingsValue struct {
+	EnabledProviders []string `json:"enabledProviders"` // ["stripe", "paypal"]
+	DefaultCurrency  string   `json:"defaultCurrency"`  // ISO 4217 (e.g. "USD")
+}

@@ -1,0 +1,51 @@
+package repo
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestLoadBrandConfig_NetworkFieldsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	yaml := `brand:
+  name: "Test Brand"
+  network:
+    allowUserCustomNode: true
+    showAdvancedDiagnostics: true
+    showNodePoolUI: true
+    allowDiscoverToggle: false
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "brand.yaml"), []byte(yaml), 0o600))
+
+	cfg, err := LoadBrandConfig(dir)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, "Test Brand", cfg.Name)
+	assert.True(t, cfg.Network.AllowUserCustomNode)
+	assert.True(t, cfg.Network.ShowAdvancedDiagnostics)
+	assert.True(t, cfg.Network.ShowNodePoolUI)
+	assert.False(t, cfg.Network.AllowDiscoverToggle, "AllowDiscoverToggle defaults false when explicitly set to false")
+}
+
+func TestLoadBrandConfig_NetworkFieldsDefaultFalse(t *testing.T) {
+	dir := t.TempDir()
+	// brand.yaml without a network: section — every NetworkFields entry
+	// must default to false (the locked-down baseline).
+	yaml := `brand:
+  name: "Bare Brand"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "brand.yaml"), []byte(yaml), 0o600))
+
+	cfg, err := LoadBrandConfig(dir)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, "Bare Brand", cfg.Name)
+	assert.False(t, cfg.Network.AllowUserCustomNode)
+	assert.False(t, cfg.Network.ShowAdvancedDiagnostics)
+	assert.False(t, cfg.Network.ShowNodePoolUI)
+	assert.False(t, cfg.Network.AllowDiscoverToggle)
+}

@@ -1,0 +1,747 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+package guest
+
+import (
+	"context"
+	"math/big"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/mobazha/mobazha/pkg/contracts"
+	"github.com/mobazha/mobazha/pkg/database"
+	"github.com/mobazha/mobazha/pkg/distribution"
+	"github.com/mobazha/mobazha/pkg/models"
+	"github.com/mobazha/mobazha/pkg/redact"
+	pkgutxo "github.com/mobazha/mobazha/pkg/utxo"
+	iwallet "github.com/mobazha/mobazha/pkg/wallet-interface"
+)
+
+const (
+	evmPollInterval = 15 * time.Second
+	// confirmationPollInterval is the tick used by pollConfirmationsLoop
+	// for every chain family. UTXO and direct-observed rails use the same
+	// polling loop; managed EVM has its own monitor and is
+	// unaffected.
+	confirmationPollInterval = 30 * time.Second
+	evmGracePeriod           = 1 * time.Hour
+	utxoGracePeriod          = 1 * time.Hour
+	fallbackGracePeriod      = 1 * time.Hour
+)
+
+// ChainBalanceChecker abstracts chain-specific balance queries so the monitor
+// doesn't depend on concrete chain clients.
+type ChainBalanceChecker interface {
+	GetAddressBalance(ctx context.Context, chainKey string, address string) (*big.Int, error)
+}
+
+// GuestPaymentMonitor polls chain RPCs to detect payments for active Guest Orders.
+// Each order in AWAITING_PAYMENT or PAYMENT_DETECTED state gets a goroutine
+// that delegates to the configured rail monitor.
+type GuestPaymentMonitor struct {
+	db                    database.Database
+	guestService          contracts.GuestOrderService
+	balanceCheck          ChainBalanceChecker
+	utxoMonitor           *pkgutxo.Monitor
+	chainOps              pkgutxo.ChainOperations
+	multiwallet           contracts.WalletOperator
+	externalPayments      *distribution.ExternalPaymentRuntimeCatalog
+	evmManagedEscrowWatch EVMManagedEscrowWatcher
+	gracePeriod           time.Duration
+	// confirmationInterval is the tick used by pollConfirmationsLoop.
+	// Defaults to confirmationPollInterval (30s); test-only setter shrinks it
+	// so suite runtime stays under a second instead of multi-minute waits.
+	confirmationInterval time.Duration
+
+	mu      sync.Mutex
+	watches map[string]context.CancelFunc // orderToken → cancel
+	stopCh  chan struct{}
+	stopped bool
+}
+
+// NewGuestPaymentMonitor creates a monitor. balanceCheck may be nil when no
+// legacy balance-observed chain is configured.
+func NewGuestPaymentMonitor(
+	db database.Database,
+	guestService contracts.GuestOrderService,
+	balanceCheck ChainBalanceChecker,
+) *GuestPaymentMonitor {
+	return &GuestPaymentMonitor{
+		db:                   db,
+		guestService:         guestService,
+		balanceCheck:         balanceCheck,
+		gracePeriod:          utxoGracePeriod,
+		confirmationInterval: confirmationPollInterval,
+		watches:              make(map[string]context.CancelFunc),
+		stopCh:               make(chan struct{}),
+	}
+}
+
+// SetConfirmationPollInterval overrides the default 30s tick used by
+// pollConfirmationsLoop. Test-only — production callers should rely on
+// the default. Must be called before any WatchOrder for the change to
+// affect new polling goroutines.
+func (m *GuestPaymentMonitor) SetConfirmationPollInterval(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d > 0 {
+		m.confirmationInterval = d
+	}
+}
+
+// SetBalanceChecker injects the legacy balance checker after chain clients are
+// initialized. Safe to call before any WatchOrder.
+func (m *GuestPaymentMonitor) SetBalanceChecker(balance ChainBalanceChecker) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.balanceCheck = balance
+}
+
+// SetUTXOMonitor injects the UTXO Monitor (Electrum/Mempool sources) used for
+// payment detection and post-detection confirmation polling.
+func (m *GuestPaymentMonitor) SetUTXOMonitor(mon *pkgutxo.Monitor) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.utxoMonitor = mon
+	m.chainOps = mon
+}
+
+// SetMultiwallet injects the multiwallet used to resolve UTXO address →
+// scriptPubKey. Must be called before any UTXO orders are watched.
+func (m *GuestPaymentMonitor) SetMultiwallet(mw contracts.WalletOperator) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.multiwallet = mw
+}
+
+// EVMManagedEscrowWatcher registers guest EVM funding addresses with the managed escrow monitor.
+type EVMManagedEscrowWatcher interface {
+	RegisterWatch(ctx context.Context, order *models.GuestOrder) error
+	StopWatch(orderToken string)
+}
+
+// SetEVMManagedEscrowWatch wires the managed escrow live monitor bridge (Phase 3B).
+func (m *GuestPaymentMonitor) SetEVMManagedEscrowWatch(w EVMManagedEscrowWatcher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.evmManagedEscrowWatch = w
+}
+
+// SetExternalPaymentRuntimeCatalog injects the Core-owned historical runtime
+// catalog. Its implementations remain lifecycle-owned by the composition root.
+func (m *GuestPaymentMonitor) SetExternalPaymentRuntimeCatalog(catalog *distribution.ExternalPaymentRuntimeCatalog) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.externalPayments = catalog
+}
+
+// WatchOrder starts monitoring a newly created guest order for incoming payments.
+func (m *GuestPaymentMonitor) WatchOrder(order *models.GuestOrder) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.watches[order.OrderToken]; exists {
+		return
+	}
+	m.startWatchingLocked(order)
+}
+
+// StopAll cancels all active watchers and signals shutdown. Safe to call multiple times.
+func (m *GuestPaymentMonitor) StopAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped {
+		return
+	}
+	m.stopped = true
+	close(m.stopCh)
+	for token, cancel := range m.watches {
+		cancel()
+		delete(m.watches, token)
+	}
+	if m.utxoMonitor != nil {
+		m.utxoMonitor.Stop()
+	}
+}
+
+// RestoreWatches reloads active orders from DB and restarts their watchers.
+// Called during node startup.
+func (m *GuestPaymentMonitor) RestoreWatches(ctx context.Context) error {
+	if m.db == nil {
+		return nil
+	}
+	var orders []models.GuestOrder
+	err := m.db.View(func(tx database.Tx) error {
+		return tx.Read().Where("state IN ?",
+			[]int{int(models.GuestOrderAwaitingPayment), int(models.GuestOrderPaymentDetected)},
+		).Find(&orders).Error
+	})
+	if err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	restored := 0
+	for i := range orders {
+		var provider PaymentGracePeriodProvider
+		route := guestOrderPaymentRoute(&orders[i])
+		if !route.IsZero() && m.externalPayments != nil {
+			if runtime, resolveErr := m.externalPayments.Resolve(route); resolveErr == nil {
+				provider = runtime
+			}
+		}
+		grace := guestOrderPaymentGrace(&orders[i], resolvePaymentGracePeriod(orders[i].PaymentCoin, provider))
+		if time.Now().After(orders[i].ExpiresAt.Add(grace)) {
+			continue
+		}
+		if _, exists := m.watches[orders[i].OrderToken]; exists {
+			continue
+		}
+		before := len(m.watches)
+		m.startWatchingLocked(&orders[i])
+		if len(m.watches) > before {
+			restored++
+		}
+	}
+	log.Infof("Restored %d guest order watches (of %d active)", restored, len(orders))
+	return nil
+}
+
+// ActiveWatchCount returns the number of orders being monitored.
+func (m *GuestPaymentMonitor) ActiveWatchCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.watches)
+}
+
+func (m *GuestPaymentMonitor) startWatchingLocked(order *models.GuestOrder) {
+	coinType := order.PaymentCoin
+
+	coinInfo, err := iwallet.CoinInfoFromCoinType(iwallet.CoinType(coinType))
+	if err != nil {
+		log.Warningf("unknown coin type %q (order %s) — cannot monitor", coinType, redact.Token(order.OrderToken))
+		return
+	}
+
+	switch {
+	case coinInfo.IsEthTypeChain():
+		if order.HasManagedEscrowGuestFundingTarget() {
+			if m.evmManagedEscrowWatch == nil {
+				log.Warningf("no managed EVM watch registrar for order %s — will retry on RestoreWatches", redact.Token(order.OrderToken))
+				return
+			}
+			token := order.OrderToken
+			if err := m.evmManagedEscrowWatch.RegisterWatch(context.Background(), order); err != nil {
+				log.Warningf("register managed EVM watch for %s: %v", redact.Token(token), err)
+				return
+			}
+			m.watches[token] = func() { m.evmManagedEscrowWatch.StopWatch(token) }
+			return
+		}
+		if m.balanceCheck != nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			m.watches[order.OrderToken] = cancel
+			go m.pollEVMLoop(ctx, order)
+		} else {
+			log.Warningf("no EVM balance checker for coin %q (order %s) — will retry on RestoreWatches", coinType, redact.Token(order.OrderToken))
+		}
+
+	case coinInfo.Chain == iwallet.ChainTRON:
+		if m.balanceCheck != nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			m.watches[order.OrderToken] = cancel
+			go m.pollEVMLoop(ctx, order)
+		} else {
+			log.Warningf("no EVM/TRON balance checker for coin %q (order %s) — will retry on RestoreWatches", coinType, redact.Token(order.OrderToken))
+		}
+
+	case coinInfo.Chain.IsUTXOChain():
+		if m.utxoMonitor != nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			m.watches[order.OrderToken] = cancel
+			go m.watchUTXOOrder(ctx, order)
+		} else {
+			log.Warningf("no UTXO monitor for coin %q (order %s) — will retry on RestoreWatches", coinType, redact.Token(order.OrderToken))
+		}
+
+	default:
+		route := guestOrderPaymentRoute(order)
+		if err := route.Validate(); err != nil {
+			log.Warningf("direct observed order %s has invalid durable route: %v", redact.Token(order.OrderToken), err)
+			return
+		}
+		if route.AssetID != order.PaymentCoin {
+			log.Warningf("direct observed order %s route asset does not match payment coin", redact.Token(order.OrderToken))
+			return
+		}
+		if m.externalPayments == nil {
+			log.Warningf("no direct observed runtime catalog for order %s", redact.Token(order.OrderToken))
+			return
+		}
+		runtime, err := m.externalPayments.Resolve(route)
+		if err != nil {
+			log.Warningf("resolve direct observed runtime for order %s: %v", redact.Token(order.OrderToken), err)
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		m.watches[order.OrderToken] = cancel
+		go m.watchExternalPaymentOrder(ctx, order, runtime)
+	}
+}
+
+func (m *GuestPaymentMonitor) pollEVMLoop(ctx context.Context, order *models.GuestOrder) {
+	ticker := time.NewTicker(evmPollInterval)
+	defer ticker.Stop()
+	defer m.removeWatch(order.OrderToken)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
+			return
+		case <-ticker.C:
+			if time.Now().After(order.ExpiresAt.Add(evmGracePeriod)) {
+				return
+			}
+			if m.checkBalancePayment(ctx, order) {
+				return
+			}
+		}
+	}
+}
+
+func (m *GuestPaymentMonitor) checkBalancePayment(ctx context.Context, order *models.GuestOrder) bool {
+	balance, err := m.balanceCheck.GetAddressBalance(ctx, order.PaymentCoin, order.PaymentAddress)
+	if err != nil || balance == nil || balance.Sign() == 0 {
+		return false
+	}
+
+	expectedAmount := new(big.Int)
+	if _, ok := expectedAmount.SetString(order.PaymentAmount, 10); !ok {
+		log.Warningf("invalid payment amount %q for order %s", order.PaymentAmount, redact.Token(order.OrderToken))
+		return false
+	}
+
+	if balance.Cmp(expectedAmount) >= 0 {
+		if err := m.guestService.HandlePaymentDetected(order.OrderToken, "", nil); err != nil {
+			log.Warningf("handle payment detected for %s (%s): %v", redact.Token(order.OrderToken), order.PaymentCoin, err)
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func (m *GuestPaymentMonitor) removeWatch(orderToken string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cancel, ok := m.watches[orderToken]; ok {
+		cancel()
+		delete(m.watches, orderToken)
+	}
+}
+
+func (m *GuestPaymentMonitor) watchUTXOOrder(ctx context.Context, order *models.GuestOrder) {
+	defer m.removeWatch(order.OrderToken)
+
+	coinInfo, err := iwallet.CoinInfoFromCoinType(iwallet.CoinType(order.PaymentCoin))
+	if err != nil {
+		log.Warningf("parse coin type for %s: %v", redact.Token(order.OrderToken), err)
+		return
+	}
+	utils, err := utxoAddressUtilsFor(m.multiwallet, coinInfo.Chain)
+	if err != nil {
+		log.Warningf("UTXO wallet for %s unavailable: %v", redact.Token(order.OrderToken), err)
+		return
+	}
+	scriptPubKey, err := utils.AddressToScriptPubKey(order.PaymentAddress)
+	if err != nil {
+		log.Warningf("compute scriptPubKey for %s: %v", redact.Token(order.OrderToken), err)
+		return
+	}
+
+	expectedAmount, ok := parsePaymentAmount(order.PaymentAmount)
+	if !ok {
+		log.Warningf("invalid payment amount %q for order %s", order.PaymentAmount, redact.Token(order.OrderToken))
+		return
+	}
+
+	detected := make(chan string, 1)
+
+	wa := &pkgutxo.WatchedAddress{
+		Address:        order.PaymentAddress,
+		ScriptPubKey:   scriptPubKey,
+		ChainType:      coinInfo.Chain,
+		OrderID:        order.OrderToken,
+		ExpectedAmount: expectedAmount,
+		ExpiresAt:      order.ExpiresAt,
+		OnPayment: func(tx *iwallet.Transaction, status pkgutxo.PaymentStatus) {
+			txHash := string(tx.ID)
+			paid := pkgutxo.AmountPaidTo(tx, order.PaymentAddress)
+			switch status {
+			case pkgutxo.PaymentStatusNormal, pkgutxo.PaymentStatusOverpay:
+				if status == pkgutxo.PaymentStatusOverpay {
+					log.Warningf("overpayment for guest order %s: paid=%d expected=%d tx=%s",
+						redact.Token(order.OrderToken), paid, expectedAmount, txHash)
+				}
+				if err := m.guestService.HandlePaymentDetected(order.OrderToken, txHash, nil); err != nil {
+					log.Warningf("handle UTXO payment detected for %s: %v", redact.Token(order.OrderToken), err)
+					return
+				}
+				select {
+				case detected <- txHash:
+				default:
+				}
+			case pkgutxo.PaymentStatusPartial:
+				if err := m.guestService.HandleLatePayment(order.OrderToken, txHash, "partial", paid, expectedAmount); err != nil {
+					log.Warningf("record partial payment for %s: %v", redact.Token(order.OrderToken), err)
+				}
+			case pkgutxo.PaymentStatusExpired:
+				if err := m.guestService.HandleLatePayment(order.OrderToken, txHash, "expired", paid, expectedAmount); err != nil {
+					log.Warningf("record expired-window payment for %s: %v", redact.Token(order.OrderToken), err)
+				}
+			default:
+				log.Warningf("unknown payment status %v for guest order %s", status, redact.Token(order.OrderToken))
+			}
+		},
+	}
+
+	if err := m.utxoMonitor.WatchAddress(wa); err != nil {
+		log.Warningf("watch UTXO address for %s: %v", redact.Token(order.OrderToken), err)
+		return
+	}
+
+	// Single deadline shared with pollConfirmationsLoop, mirroring the
+	// XMR watcher: payment window + grace covers both detection and
+	// confirmation polling.
+	deadline := order.ExpiresAt.Add(utxoGracePeriod)
+
+	// If the order was restored at PAYMENT_DETECTED (node restart), skip
+	// waiting for the detected channel and go straight to confirmation
+	// polling. The WatchAddress above is still needed so that any new
+	// transactions (top-ups, double-spends) are handled correctly.
+	if order.State == models.GuestOrderPaymentDetected && order.PaymentTxHash != "" {
+		log.Infof("restored PAYMENT_DETECTED order %s — resuming confirmation polling for tx %s",
+			redact.Token(order.OrderToken), order.PaymentTxHash)
+		fetcher := &chainTxFetcher{ops: m.chainOps, chain: coinInfo.Chain, txHash: order.PaymentTxHash}
+		m.pollConfirmationsLoop(ctx, order.OrderToken, order.RequiredConfs, fetcher, deadline)
+		_ = m.utxoMonitor.UnwatchAddress(order.PaymentAddress)
+		return
+	}
+
+	expiryTimer := time.NewTimer(time.Until(deadline))
+	defer expiryTimer.Stop()
+
+	select {
+	case <-ctx.Done():
+	case <-m.stopCh:
+	case <-expiryTimer.C:
+	case txHash := <-detected:
+		fetcher := &chainTxFetcher{ops: m.chainOps, chain: coinInfo.Chain, txHash: txHash}
+		m.pollConfirmationsLoop(ctx, order.OrderToken, order.RequiredConfs, fetcher, deadline)
+	}
+
+	_ = m.utxoMonitor.UnwatchAddress(order.PaymentAddress)
+}
+
+// pollConfirmationsLoop is the unified confirmation polling loop used by
+// every chain family (ChainOperations via chainTxFetcher and provider-owned
+// direct observation via externalHeightFetcher). It exits early — without
+// burning extra RPC cycles —
+// once any of the following happens:
+//
+//   - confs reaches requiredConfs: the order has already transitioned to
+//     FUNDED inside HandleConfirmationUpdate and the auto-sweep task has been
+//     queued, so further polling is pure waste;
+//   - deadline elapses: the surrounding watcher has its own grace period,
+//     after which the order will be reconciled via the expiry path;
+//   - context / stopCh fires: monitor shutdown.
+//
+// requiredConfs comes from order.RequiredConfs (set at CreateOrder via
+// requiredConfsForCoin). requiredConfs <= 0 still triggers early exit on
+// the first successful update — leaving such orders to poll forever would
+// be a strictly worse failure mode than stopping eagerly.
+//
+// Health: a transient health failure (e.g. wallet-rpc restarting during
+// node startup, Electrum reconnect) MUST NOT terminate the loop — the
+// in-loop Healthy() check + continue plus the underlying source's own
+// backoff handle recovery. The loop only exits via ctx / stopCh / deadline
+// / requiredConfs-met. Previous code did an early-return on initial
+// !Healthy(), which silently broke confirmation polling for any order
+// whose monitor was rehydrated during a flaky window.
+//
+// Note: prior to unification the UTXO/EVM/Solana path did NOT early-exit on
+// funding threshold, so every funded order kept hitting Electrum/EVM RPC
+// every 30s until its 1h grace expired (~239 wasted calls per order). This
+// loop fixes that as a side effect of the merge.
+func (m *GuestPaymentMonitor) pollConfirmationsLoop(
+	ctx context.Context,
+	orderToken string,
+	requiredConfs int,
+	fetcher confirmationFetcher,
+	deadline time.Time,
+) {
+	interval := m.confirmationInterval
+	if interval <= 0 {
+		interval = confirmationPollInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	graceTimer := time.NewTimer(time.Until(deadline))
+	defer graceTimer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.stopCh:
+			return
+		case <-graceTimer.C:
+			log.Warningf("%s confirmation polling for %s expired (deadline reached)",
+				fetcher.Label(), redact.Token(orderToken))
+			return
+		case <-ticker.C:
+			if !fetcher.Healthy() {
+				continue
+			}
+			confs, err := fetcher.Fetch(ctx)
+			if err != nil {
+				log.Warningf("%s confirmations for %s: %v",
+					fetcher.Label(), redact.Token(orderToken), err)
+				continue
+			}
+			if err := m.guestService.HandleConfirmationUpdate(orderToken, confs); err != nil {
+				log.Warningf("handle %s confirmation update for %s: %v",
+					fetcher.Label(), redact.Token(orderToken), err)
+				continue
+			}
+			if requiredConfs > 0 && confs >= requiredConfs {
+				log.Infof("%s order %s reached %d/%d confirmations, polling complete",
+					fetcher.Label(), redact.Token(orderToken), confs, requiredConfs)
+				return
+			}
+			if requiredConfs <= 0 {
+				return
+			}
+		}
+	}
+}
+
+// gracePeriodForCoin provides the provider-free fallback used by order cleanup
+// code that does not own a live module runtime.
+func gracePeriodForCoin(paymentCoin string) time.Duration {
+	return resolvePaymentGracePeriod(paymentCoin, nil)
+}
+
+// PaymentGracePeriodProvider supplies asset-specific timing policy without
+// exposing a concrete direct-observed client to order lifecycle code.
+type PaymentGracePeriodProvider interface {
+	PaymentGracePeriod(asset iwallet.CoinType) time.Duration
+}
+
+func resolvePaymentGracePeriod(paymentCoin string, provider PaymentGracePeriodProvider) time.Duration {
+	coinInfo, err := iwallet.CoinInfoFromCoinType(iwallet.CoinType(paymentCoin))
+	if err != nil {
+		return fallbackGracePeriod
+	}
+	switch {
+	case coinInfo.IsEthTypeChain() || coinInfo.Chain == iwallet.ChainTRON:
+		return evmGracePeriod
+	case coinInfo.Chain.IsUTXOChain():
+		return utxoGracePeriod
+	default:
+		if provider != nil {
+			if grace := provider.PaymentGracePeriod(iwallet.CoinType(paymentCoin)); grace > 0 {
+				return grace
+			}
+		}
+		return fallbackGracePeriod
+	}
+}
+
+func parsePaymentAmount(amount string) (uint64, bool) {
+	v, err := strconv.ParseUint(amount, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// watcherSettleSlack is how many monitor poll cycles the local expiry
+// timer waits past order.ExpiresAt + grace before unwatching the external
+// account. The provider's reaper runs on its own poll-loop tick,
+// so the local watcher must outlive at least one (ideally a few) of those
+// ticks — otherwise the watcher's deferred UnwatchSubaddress can race the
+// monitor's late Partial/Expired callback, swallowing HandleLatePayment.
+//
+// Sized in multiples of PollInterval (default 30s × 4 = 2min slack) so
+// the buffer scales with whatever poll cadence the monitor is configured
+// for. Tests inject sub-second intervals; production uses 30s.
+const watcherSettleSlack = 4
+
+// computeWatcherDeadline returns the local expiryTimer deadline used by
+// watchExternalPaymentOrder. Extracted so the slack contract can be unit tested
+// without spinning up a full Monitor + Source stack. monitorPollInterval
+// comes from the injected direct observed runtime.
+func computeWatcherDeadline(orderDeadline time.Time, monitorPollInterval time.Duration) time.Time {
+	return orderDeadline.Add(time.Duration(watcherSettleSlack) * monitorPollInterval)
+}
+
+// watchExternalPaymentOrder is a thin watcher shell symmetric to
+// watchUTXOOrder.
+// All polling happens inside the direct observed runtime — this function
+// translates normalized events into the GuestOrderService
+// contract and drives confirmation polling once the order is funded.
+//
+// Lifecycle:
+//   - WatchPayment registers OnPayment with the provider-owned monitor.
+//   - The first Confirmed/Overpay event hands off to pollConfirmationsLoop
+//     and the function returns once the loop completes.
+//   - Pool events fire HandlePoolPayment (UX hint; state stays in
+//     AWAITING_PAYMENT — see service.HandlePoolPayment for rationale).
+//   - Partial/Expired events fire HandleLatePayment and the watcher returns.
+//   - On context cancel / shutdown the function returns and the deferred
+//     UnwatchPayment unregisters.
+//
+// Expiry: the local select-case timer fires at
+// (deadline + watcherSettleSlack × PollInterval). The slack guarantees
+// the monitor's reapExpired has time to deliver Partial/Expired into our
+// terminated channel before we tear down. Without the slack, a tx that
+// arrives partial right at the grace boundary can be lost.
+func (m *GuestPaymentMonitor) watchExternalPaymentOrder(
+	ctx context.Context,
+	order *models.GuestOrder,
+	runtime distribution.ExternalPaymentRuntime,
+) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.watches, order.OrderToken)
+		m.mu.Unlock()
+	}()
+
+	expectedAmount, ok := parsePaymentAmount(order.PaymentAmount)
+	if !ok || expectedAmount == 0 {
+		log.Warningf("invalid externally observed payment amount %q for order %s", order.PaymentAmount, redact.Token(order.OrderToken))
+		return
+	}
+
+	// Shared deadline: payment window + confirmation window. Same value is
+	// used both for the local select-case timeout and as the
+	// pollConfirmationsLoop deadline once the order funds.
+	grace := guestOrderPaymentGrace(order, monitorGracePeriod(runtime, iwallet.CoinType(order.PaymentCoin)))
+	deadline := order.ExpiresAt.Add(grace)
+
+	type detection struct {
+		txHash string
+		height uint64
+	}
+	detected := make(chan detection, 1)
+	terminated := make(chan struct{})
+
+	if runtime == nil {
+		log.Warningf("no direct observed payment runtime for order %s", redact.Token(order.OrderToken))
+		return
+	}
+	wa := &distribution.ExternalPaymentWatch{
+		AddressIndex:   order.AddressIndex,
+		OrderID:        order.OrderToken,
+		Asset:          iwallet.CoinType(order.PaymentCoin),
+		ExpectedAmount: expectedAmount,
+		ExpiresAt:      order.ExpiresAt,
+		OnPayment: func(evt distribution.ExternalPaymentEvent) {
+			switch evt.Status {
+			case distribution.ExternalPaymentConfirmed, distribution.ExternalPaymentOverpaid:
+				if evt.Status == distribution.ExternalPaymentOverpaid {
+					log.Warningf("external overpayment for guest order %s: paid=%d expected=%d",
+						redact.Token(order.OrderToken), evt.TotalConfirmed, expectedAmount)
+				}
+				opts := &contracts.PaymentDetectedOpts{TxBlockHeight: evt.MaxBlockHeight}
+				if err := m.guestService.HandlePaymentDetected(order.OrderToken, evt.LastTxHash, opts); err != nil {
+					log.Warningf("handle externally observed payment for %s: %v", redact.Token(order.OrderToken), err)
+					return
+				}
+				select {
+				case detected <- detection{txHash: evt.LastTxHash, height: evt.MaxBlockHeight}:
+				default:
+				}
+
+			case distribution.ExternalPaymentPending:
+				// Pool tx is mempool-only — record as a UX hint without
+				// changing order state. State remains AWAITING_PAYMENT
+				// until reapExpired (Partial/Expired) or a confirmed
+				// poll mines the tx. This preserves the invariant that
+				// PAYMENT_DETECTED implies an on-chain tx and lets
+				// CleanupExpiredOrders sweep pool-evicted orders on the
+				// AWAITING_PAYMENT path without special casing.
+				if err := m.guestService.HandlePoolPayment(order.OrderToken, evt.LastTxHash, evt.TotalPending); err != nil {
+					log.Warningf("handle pending external payment for %s: %v", redact.Token(order.OrderToken), err)
+				}
+
+			case distribution.ExternalPaymentPartial, distribution.ExternalPaymentExpired:
+				status := "expired"
+				if evt.Status == distribution.ExternalPaymentPartial {
+					status = "partial"
+				}
+				log.Warningf("external payment watch for %s ended (%s); confirmed=%d pending=%d expected=%d",
+					redact.Token(order.OrderToken), status, evt.TotalConfirmed, evt.TotalPending, expectedAmount)
+				if err := m.guestService.HandleLatePayment(order.OrderToken, evt.LastTxHash, status, evt.TotalConfirmed, expectedAmount); err != nil {
+					log.Warningf("record external %s payment for %s: %v", status, redact.Token(order.OrderToken), err)
+				}
+				select {
+				case <-terminated:
+				default:
+					close(terminated)
+				}
+			}
+		},
+	}
+
+	if err := runtime.WatchPayment(wa); err != nil {
+		log.Warningf("watch external payment account for %s: %v", redact.Token(order.OrderToken), err)
+		return
+	}
+	defer runtime.UnwatchPayment(order.AddressIndex)
+
+	// Watcher deadline = monitor's logical deadline + slack so reapExpired
+	// has time to deliver Partial/Expired before we unwatch. See
+	// watcherSettleSlack docs and computeWatcherDeadline.
+	watcherDeadline := computeWatcherDeadline(deadline, runtime.PaymentPollInterval())
+	expiryTimer := time.NewTimer(time.Until(watcherDeadline))
+	defer expiryTimer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return
+	case <-m.stopCh:
+		return
+	case <-expiryTimer.C:
+		// pollLoop's reapExpired didn't beat our deadline+slack —
+		// either it raced us (common; ReapWatch is idempotent) or
+		// the provider runtime was unhealthy through the whole window (rare;
+		// reap with the last accumulated snapshot is best-effort but
+		// preferable to a silent UnwatchSubaddress that loses any
+		// pool/partial state).
+		log.Warningf("external payment watcher for %s past deadline+slack; reaping",
+			redact.Token(order.OrderToken))
+		runtime.ReapPayment(order.AddressIndex)
+		return
+	case <-terminated:
+		return
+	case d := <-detected:
+		fetcher := &externalHeightFetcher{monitor: runtime, txHeight: d.height, label: order.PaymentCoin}
+		m.pollConfirmationsLoop(ctx, order.OrderToken, order.RequiredConfs, fetcher, deadline)
+	}
+}
+
+func monitorGracePeriod(runtime distribution.ExternalPaymentRuntime, asset iwallet.CoinType) time.Duration {
+	if runtime != nil {
+		if grace := runtime.PaymentGracePeriod(asset); grace > 0 {
+			return grace
+		}
+	}
+	return fallbackGracePeriod
+}

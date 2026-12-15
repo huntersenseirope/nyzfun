@@ -1,0 +1,411 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	jsonpatch "github.com/evanphx/json-patch/v5"
+	"github.com/go-chi/chi/v5"
+	peer "github.com/libp2p/go-libp2p/core/peer"
+	"github.com/mobazha/mobazha/pkg/core/coreiface"
+	"github.com/mobazha/mobazha/pkg/models"
+)
+
+func (g *Gateway) handleGETProfile(w http.ResponseWriter, r *http.Request) {
+	peerIDStr := chi.URLParam(r, "peerID")
+
+	useCache, _ := strconv.ParseBool(r.URL.Query().Get("usecache"))
+
+	prof := getProfileService(r)
+	if prof == nil {
+		ErrorResponse(w, http.StatusServiceUnavailable, "node services initializing")
+		return
+	}
+
+	var (
+		profile *models.Profile
+		err     error
+	)
+	if peerIDStr == "" || peerIDStr == getIdentityService(r).Identity().String() {
+		profile, err = prof.GetMyProfile()
+		if errors.Is(err, coreiface.ErrNotFound) {
+			ErrorResponse(w, http.StatusNotFound, err.Error())
+			return
+		} else if err != nil {
+			ErrorResponse(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if stats, err := prof.GetProfileStats(); err == nil {
+			profile.Stats = stats
+		}
+	} else {
+		pid, err := peer.Decode(peerIDStr)
+		if err != nil {
+			ErrorResponse(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		reqCtx := extractRequestContext(r)
+		profile, err = prof.GetProfile(r.Context(), pid, reqCtx, useCache)
+		if errors.Is(err, coreiface.ErrNotFound) {
+			ErrorResponse(w, http.StatusNotFound, err.Error())
+			return
+		} else if err != nil {
+			ErrorResponse(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	sanitizedJSONResponse(w, profile)
+}
+
+func (g *Gateway) handlePOSTProfile(w http.ResponseWriter, r *http.Request) {
+	prof := getProfileService(r)
+
+	peerIDStr := chi.URLParam(r, "peerID")
+	if peerIDStr != "" && peerIDStr != getIdentityService(r).Identity().String() {
+		ErrorResponse(w, http.StatusConflict, "profile id doesn't match with local")
+		return
+	}
+
+	if _, err := prof.GetMyProfile(); !errors.Is(err, coreiface.ErrNotFound) {
+		ErrorResponse(w, http.StatusConflict, "profile exists. use PUT to update")
+		return
+	}
+
+	var profile models.Profile
+	if err := json.NewDecoder(r.Body).Decode(&profile); err != nil {
+		ErrorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := prof.SetProfile(&profile, nil); err != nil {
+		if errors.Is(err, coreiface.ErrBadRequest) {
+			ErrorResponse(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ErrorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sanitizedJSONResponse(w, struct{}{})
+}
+
+func (g *Gateway) handlePUTProfile(w http.ResponseWriter, r *http.Request) {
+	prof := getProfileService(r)
+
+	peerIDStr := chi.URLParam(r, "peerID")
+	if peerIDStr != "" && peerIDStr != getIdentityService(r).Identity().String() {
+		ErrorResponse(w, http.StatusBadRequest, "profile id doesn't match with local")
+		return
+	}
+
+	myProfile, err := prof.GetMyProfile()
+	if errors.Is(err, coreiface.ErrNotFound) {
+		ErrorResponse(w, http.StatusConflict, "profile does not exists. use POST to create")
+		return
+	}
+	profileBytes, _ := json.Marshal(myProfile)
+
+	request, _ := io.ReadAll(r.Body)
+	patch, err := jsonpatch.MergePatch(profileBytes, request)
+	if err != nil {
+		ErrorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var profile models.Profile
+	if err := json.Unmarshal(patch, &profile); err != nil {
+		ErrorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := prof.SetProfile(&profile, nil); err != nil {
+		if errors.Is(err, coreiface.ErrBadRequest) {
+			ErrorResponse(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		ErrorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sanitizedJSONResponse(w, struct{}{})
+}
+
+func (g *Gateway) handlePOSTFetchProfiles(w http.ResponseWriter, r *http.Request) {
+	prof := getProfileService(r)
+	nodeID := getIdentityService(r).GetNodeID()
+
+	// useCache, _ := strconv.ParseBool(r.URL.Query().Get("usecache"))
+	useCache := false
+	async, _ := strconv.ParseBool(r.URL.Query().Get("async"))
+
+	var peerIDs []string
+	if err := json.NewDecoder(r.Body).Decode(&peerIDs); err != nil {
+		ErrorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	type profileWithAsyncID struct {
+		ID      string         `json:"id"`
+		PeerID  string         `json:"peerID"`
+		Profile models.Profile `json:"profile"`
+	}
+
+	type profileError struct {
+		ID     string `json:"id"`
+		PeerID string `json:"peerID"`
+		Error  string `json:"error"`
+	}
+
+	var (
+		profiles     = make([]profileWithAsyncID, 0, len(peerIDs))
+		responseChan = make(chan interface{}, 8)
+		wg           sync.WaitGroup
+	)
+
+	wg.Add(len(peerIDs))
+	go func() {
+		for _, peerIDStr := range peerIDs {
+			pid, err := peer.Decode(peerIDStr)
+			if err != nil {
+				responseChan <- profileError{
+					PeerID: peerIDStr,
+					Error:  err.Error(),
+				}
+				wg.Done()
+				continue
+			}
+			go func(p peer.ID) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+				defer cancel()
+
+				profile, err := prof.GetProfile(ctx, p, nil, useCache)
+				if err != nil {
+					responseChan <- profileError{
+						PeerID: p.String(),
+						Error:  err.Error(),
+					}
+					return
+				}
+				responseChan <- profileWithAsyncID{
+					PeerID:  p.String(),
+					Profile: *profile,
+				}
+			}(pid)
+		}
+		wg.Wait()
+		close(responseChan)
+	}()
+
+	if !async {
+		for i := range responseChan {
+			switch p := i.(type) {
+			case profileWithAsyncID:
+				profiles = append(profiles, p)
+			}
+		}
+		sanitizedJSONResponse(w, profiles)
+	} else {
+		asyncID := r.URL.Query().Get("asyncID")
+		if asyncID == "" {
+			r := make([]byte, 20)
+			rand.Read(r)
+			asyncID = hex.EncodeToString(r)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		sanitizedJSONResponse(w, struct {
+			ID string `json:"id"`
+		}{ID: asyncID})
+
+		go func() {
+			for i := range responseChan {
+				switch p := i.(type) {
+				case profileWithAsyncID:
+					p.ID = asyncID
+					g.NotifyWebsockets(nodeID)(p)
+				case profileError:
+					p.ID = asyncID
+					g.NotifyWebsockets(nodeID)(p)
+				}
+			}
+		}()
+	}
+}
+
+func (g *Gateway) handleSetModerator(w http.ResponseWriter, r *http.Request) {
+	ps := getProfileService(r)
+	var moderatorInfo models.ModeratorInfo
+	if err := json.NewDecoder(r.Body).Decode(&moderatorInfo); err != nil {
+		ErrorResponse(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	done := make(chan struct{})
+	err := ps.SetSelfAsModerator(r.Context(), &moderatorInfo, done)
+	if err != nil {
+		ErrorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	select {
+	case <-done:
+		sanitizedStringResponse(w, `{}`)
+		return
+	case <-time.After(time.Second * 10):
+		ErrorResponse(w, http.StatusInternalServerError, "timeout waiting on channel")
+		return
+	}
+}
+
+func (g *Gateway) handleUnsetModerator(w http.ResponseWriter, r *http.Request) {
+	ps := getProfileService(r)
+
+	done := make(chan struct{})
+	err := ps.RemoveSelfAsModerator(r.Context(), done)
+	if err != nil {
+		ErrorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	select {
+	case <-done:
+		sanitizedStringResponse(w, `{}`)
+		return
+	case <-time.After(time.Second * 10):
+		ErrorResponse(w, http.StatusInternalServerError, "timeout waiting on channel")
+		return
+	}
+}
+
+func (g *Gateway) handleGetModerators(w http.ResponseWriter, r *http.Request) {
+	async, _ := strconv.ParseBool(r.URL.Query().Get("async"))
+	include := r.URL.Query().Get("include")
+	useCache := false
+
+	ps := getProfileService(r)
+	is := getIdentityService(r)
+
+	if async {
+		id := r.URL.Query().Get("asyncID")
+		if id == "" {
+			return
+		}
+
+		type resp struct {
+			ID string `json:"id"`
+		}
+		response := resp{id}
+		w.WriteHeader(http.StatusAccepted)
+		sanitizedJSONResponse(w, response)
+		go func() {
+			found := make(map[string]bool)
+			foundMu := sync.Mutex{}
+
+			notifyModInfo := func(pidStr string) {
+				pid, err := peer.Decode(pidStr)
+				if err != nil {
+					return
+				}
+
+				foundMu.Lock()
+				if found[pidStr] {
+					foundMu.Unlock()
+					return
+				}
+				found[pidStr] = true
+				foundMu.Unlock()
+
+				if strings.ToLower(include) == "profile" {
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+					defer cancel()
+					profile, err := ps.GetProfile(ctx, pid, nil, useCache)
+					if err != nil {
+						return
+					}
+
+					type PeerAndProfileWithID struct {
+						Id      string          `json:"id,omitempty"`
+						PeerId  string          `json:"peerId,omitempty"`
+						Profile *models.Profile `json:"profile,omitempty"`
+					}
+					resp := PeerAndProfileWithID{Id: id, PeerId: pidStr, Profile: profile}
+					g.NotifyWebsockets(is.GetNodeID())(resp)
+				} else {
+					type wsResp struct {
+						ID     string `json:"id"`
+						PeerID string `json:"peerId"`
+					}
+					resp := wsResp{id, pidStr}
+					g.NotifyWebsockets(is.GetNodeID())(resp)
+				}
+			}
+
+			for _, mod := range ps.GetVerifiedModerators(context.Background()) {
+				go notifyModInfo(mod.String())
+			}
+
+			for mod := range ps.GetModeratorsAsync(context.Background()) {
+				go notifyModInfo(mod.String())
+			}
+		}()
+	} else {
+		moderatorIDs := ps.GetModerators(context.Background())
+
+		verifiedModIDs := ps.GetVerifiedModerators(context.Background())
+		moderatorIDs = append(moderatorIDs, verifiedModIDs...)
+
+		if strings.ToLower(include) == "profile" {
+			var profiles []*models.Profile
+			for _, pid := range moderatorIDs {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second*60)
+				defer cancel()
+				profile, err := ps.GetProfile(ctx, pid, nil, useCache)
+				if err != nil {
+					continue
+				}
+				profiles = append(profiles, profile)
+			}
+			sanitizedJSONResponse(w, profiles)
+		} else {
+			var ids []string
+			for _, id := range moderatorIDs {
+				ids = append(ids, id.String())
+			}
+			sanitizedJSONResponse(w, ids)
+		}
+	}
+}
+
+func (g *Gateway) handleBlockNode(w http.ResponseWriter, r *http.Request) {
+	_, peerID := path.Split(r.URL.Path)
+
+	prefs := getPreferencesService(r)
+
+	_, err := prefs.BlockNode(peerID)
+	if err != nil {
+		ErrorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sanitizedStringResponse(w, `{}`)
+}
+
+func (g *Gateway) handleUnBlockNode(w http.ResponseWriter, r *http.Request) {
+	_, peerID := path.Split(r.URL.Path)
+
+	prefs := getPreferencesService(r)
+
+	_, err := prefs.UnblockNode(peerID)
+	if err != nil {
+		ErrorResponse(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sanitizedStringResponse(w, `{}`)
+}

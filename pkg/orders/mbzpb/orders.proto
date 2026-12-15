@@ -1,0 +1,497 @@
+syntax = "proto3";
+option go_package = "../mbzpb";
+package mbzpb;
+
+import "google/protobuf/timestamp.proto";
+import "listing.proto";
+import "common.proto";
+import "msg.proto";
+
+message OrderOpen {
+    repeated SignedListing listings     = 1;
+    Shipping shipping                   = 2;
+    ID buyerID                          = 3;
+    google.protobuf.Timestamp timestamp = 4;
+    repeated Item items                 = 5;
+    repeated bytes ratingKeys           = 6;
+    string alternateContactInfo         = 7;
+    string chaincode                    = 8; // unique id for payment, 32
+    string pricingCoin                  = 9;
+    string amount                       = 10; // Satoshis / cents (smallest unit)
+    repeated string discountCodes       = 11;
+    repeated AppliedDiscount appliedDiscounts = 12;
+    // Immutable external deal reference. The first three fields are either all
+    // empty for a normal order or all set for a deal-backed order. feeQuoteID
+    // is optional for compatibility, but may only accompany a complete deal
+    // reference.
+    string dealLinkID                   = 13;
+    uint64 dealRevision                 = 14;
+    string termsHash                    = 15; // lowercase SHA-256 hex digest
+    string feeQuoteID                   = 16;
+    uint32 acceptanceWindowDays         = 17; // normalized buyer review window; 0 for legacy/non-deal orders
+    // One seller-scoped referral session. The seller Node validates it and
+    // never accepts a caller-supplied promoter identity or commission amount.
+    string affiliateReferralSessionID   = 18;
+
+    message AppliedDiscount {
+        string discountID = 1;
+        string title      = 2;
+        string code       = 3;
+        string valueType  = 4;  // "percentage", "fixed", "free_shipping"
+        string value      = 5;
+        string amount     = 6;  // negative, in payment currency smallest unit
+        bool   auto       = 7;
+        string codeID     = 8;
+    }
+
+    message Shipping {
+        string shipTo       = 1;
+        string address      = 2;
+        string city         = 3;
+        string state        = 4;
+        string postalCode   = 5;
+        string country      = 6;  // ISO 3166-1 alpha-2 code: "CN", "US"
+        string addressNotes = 7;
+    }
+
+    message Item {
+        string listingHash                  = 1;
+        string quantity                     = 2;
+        repeated Option options             = 3;
+        ShippingOption shippingOption       = 4;
+        string memo                         = 5;
+        reserved 6;
+        reserved "couponCodes";
+        string paymentAddress               = 7;
+        repeated string optionalFeatures    = 8;
+
+        message Option {
+            string name  = 1;
+            string value = 2;
+        }
+
+        message ShippingOption {
+            string name    = 1;  // zone name (新版) / option name (旧版)
+            string service = 2;  // rate name (新版) / service name (旧版)
+            string zoneId  = 3;  // ShippingZone.id（可选，精确匹配优先）
+            string rateId  = 4;  // ShippingRate.id（可选，精确匹配优先）
+        }
+    }
+}
+
+message OrderDecline {
+    DeclineType type                    = 1;
+    string reason                       = 2;
+    google.protobuf.Timestamp timestamp = 3;
+    string transactionID                = 4;
+
+    enum DeclineType {
+        USER_DECLINE     = 0;
+        VALIDATION_ERROR = 1;
+    }
+}
+
+message OrderConfirmation {
+    string transactionID                = 1; // Only cancelable orders.
+    google.protobuf.Timestamp timestamp = 2;
+    string payoutAddress                = 3;
+}
+
+message OrderCancel {
+    string transactionID                = 1; // Only cancelable orders.
+    google.protobuf.Timestamp timestamp = 2;
+    string reason                       = 3; // e.g. "payment_timeout", "payment_verification_timeout"
+}
+
+message RatingSignatures {
+    repeated RatingSignature sigs       = 1;
+    google.protobuf.Timestamp timestamp = 2;
+}
+
+message RatingSignature {
+    string     slug       = 1;
+    bytes ratingKey       = 2;
+    bytes vendorSignature = 3; // The signature covers the serialization of this object with the signature emptied.
+}
+
+message OrderShipment {
+    repeated ShippedItem shipments      = 1;
+    EscrowRelease releaseInfo           = 2; // Moderated orders only.
+    google.protobuf.Timestamp timestamp = 3;
+
+    message ShippedItem {
+        uint32 itemIndex = 1;
+        string note      = 2;
+        oneof delivery {
+            // Physical goods only
+            PhysicalDelivery physicalDelivery             = 3;
+
+            // Digital goods only
+            DigitalDelivery digitalDelivery               = 4;
+
+            // CryptoCurrency items only (also used for RWA Token etc.)
+            CryptocurrencyDelivery cryptocurrencyDelivery = 5;
+        }
+
+        message PhysicalDelivery {
+            string shipper        = 1;
+            string trackingNumber = 2;
+        }
+
+        message DigitalDelivery {
+            string url      = 1;
+            string password = 2;
+        }
+
+        message CryptocurrencyDelivery {
+            string transactionID = 1; // 交易哈希（适用于普通加密货币和 RWA Token等）
+        }
+    }
+}
+
+message OrderComplete {
+    repeated Rating ratings             = 1;
+    EscrowRelease releaseInfo           = 2; // Moderated orders only.
+    google.protobuf.Timestamp timestamp = 3;
+}
+
+message Rating {
+    ID vendorID                         = 1;
+    RatingSignature vendorSig           = 2;
+    ID buyerID                          = 3; // optional
+    string buyerName                    = 4; // optional
+    bytes buyerSig                      = 5; // optional
+
+    google.protobuf.Timestamp timestamp = 6;
+
+    uint32 overall                      = 7;
+    reserved 8, 9, 10, 11;
+    string review                       = 12;
+
+    bytes ratingSignature               = 13;
+
+    repeated string image_hashes        = 14;
+}
+
+
+message DisputeOpen {
+    Party openedBy                      = 1;
+    string reason                       = 2;
+    google.protobuf.Timestamp timestamp = 3;
+    bytes contract                      = 4;
+    string payoutAddress                = 5;
+    repeated string evidenceHashes      = 6;
+
+    enum Party {
+        BUYER  = 0;
+        VENDOR = 1;
+    }
+}
+
+message DisputeUpdate {
+    google.protobuf.Timestamp timestamp = 1;
+    string payoutAddress                = 2;
+    bytes contract                      = 3;
+}
+
+message DisputeClose {
+    string verdict                      = 1;
+    ModeratedEscrowRelease releaseInfo  = 2;
+    google.protobuf.Timestamp timestamp = 3;
+
+    message ModeratedEscrowRelease {
+        repeated Signature escrowSignatures = 1;
+        repeated Outpoint outpoints         = 2;
+
+        string buyerAddress                 = 3;
+        string buyerAmount                  = 4;
+
+        string vendorAddress                = 5;
+        string vendorAmount                 = 6;
+
+        string moderatorAddress             = 7;
+        string moderatorAmount              = 8;
+
+        string transactionFee               = 9;
+    }
+}
+
+message Outpoint {
+    bytes fromID                        = 1;
+    string value                        = 2;
+}
+
+message DisputeAccept {
+    google.protobuf.Timestamp timestamp = 1;
+    string closedBy                     = 2;
+    string txid                         = 3;
+}
+
+message Refund {
+    oneof refundInfo {
+        string transactionID      = 1;
+        EscrowRelease releaseInfo = 2;
+    }
+    string amount                       = 3;
+    google.protobuf.Timestamp timestamp = 4;
+    // Zero-based OrderOpen item indexes covered by this refund. Empty means
+    // the refund cannot be allocated safely and Affiliate falls back to a
+    // whole-order reversal.
+    repeated uint32 refundedItemIndexes = 5;
+}
+
+message PaymentSent {
+    // Legacy representative transaction hash only. Do not use this field as
+    // payment verification authority: monitored crypto payments may be funded
+    // by multiple txs/logs/outputs, and verification is owned by
+    // PaymentObservation aggregation / PaymentSession.paymentProgress.
+    string transactionID                = 1;
+    string chaincode                    = 2; // Hex encoded
+    reserved 3;
+    reserved "method";
+    string contractAddress              = 4; // 合约地址
+    string payerAddress                 = 5; // 支付者地址
+    string moderator                    = 6; // 仲裁者（可选）, peerID
+    string moderatorAddress             = 7; // 仲裁者地址
+    string amount                       = 8; // 支付金额, Satoshis
+    string coin                         = 9; // 支付货币
+    // field 10 removed (was fromAddress, now using payerAddress)
+    string toAddress                    = 11; // 目标地址
+    string script                       = 12; // Hex encoded, usually redeem script.
+    string escrowReleaseFee             = 13;
+    uint32 escrowTimeoutHours           = 14;
+    string platformAmount               = 15; // Satoshis
+    string platformAddr                 = 16;
+    string refundAddress                = 17; // 退款地址
+    PaymentMethod paymentMethod         = 18; // 支付方式信息
+    google.protobuf.Timestamp timestamp = 19;
+    string paymentTokenAddress          = 20; // 支付代币合约地址（通用，适用于所有 Token 支付，ETH为零地址）
+    string buyerReceiveAddress          = 21; // 买家接收 Token 的地址（支持多链地址格式，多商品共用）
+    SettlementSpec settlementSpec       = 22; // 显式结算路由，避免接收端从地址/脚本字段推导 managed escrow / legacy 路径
+    string cancelFeeAmount              = 23; // 创建支付意图时锁定的 managed escrow Tier 1 cancel/refund 平台费
+    // Deduplicated funding facts that contributed to this payment. This is the
+    // cross-node verification surface for monitored crypto payments; receivers
+    // should verify these facts against chain data instead of treating
+    // transactionID as authoritative.
+    repeated FundingFact fundingFacts   = 24;
+    // Confirmation policy used by the node that aggregated fundingFacts.
+    // Empty means chain_confirmed for backwards compatibility.
+    string confirmationPolicy            = 25;
+
+    enum Method {
+        DIRECT              = 0; // Address request
+        CANCELABLE          = 1; // 1 of 2 cancelable address
+        MODERATED           = 2; // 2 of 3 escrow address
+        RWA_ESCROW          = 3; // RWA 托管模式：通过 createOrderFromListing 锁定资金，需卖家确认
+        RWA_INSTANT         = 4; // RWA 即时模式：通过 instantBuy 原子交换完成
+        FIAT                = 5; // 法币支付（Stripe / PayPal），以 PaymentSent.Coin 的 canonical 形式处理
+    }
+
+    message PaymentMethod {
+        string type  = 1; // 支付方式类型
+        string brand = 2; // 卡品牌（如果是信用卡支付）
+        string last4 = 3; // 卡号后四位（如果是信用卡支付）
+    }
+
+    message SettlementSpec {
+        Method method      = 1; // trust semantics
+        string payMode     = 2; // address_monitored / client_signed / provider
+        string escrowType  = 3; // none / utxo_script / evm_contract / solana_program / managed_escrow / fiat_provider
+    }
+
+    message FundingFact {
+        string id                         = 1;
+        string chainNamespace             = 2;
+        string chainReference             = 3;
+        string txHash                     = 4;
+        string txHashSource               = 5;
+        int32 eventIndex                  = 6;
+        string eventType                  = 7;
+        string fromAddress                = 8;
+        string toAddress                  = 9;
+        string tokenAddress               = 10;
+        string amount                     = 11;
+        int64 blockNumber                 = 12;
+        int32 confirmations               = 13;
+        string status                     = 14;
+        string source                     = 15;
+        google.protobuf.Timestamp observedAt = 16;
+    }
+}
+
+// SettlementKeyOffer publishes one Identity-signed, attempt-scoped public key
+// before a crypto funding target becomes actionable. Moderated offers bind the
+// selected moderator, funding amount, timeout, buyer refund destination and
+// moderator payout. TTLs and availability leases deliberately do not belong
+// to this wire version.
+message SettlementKeyOffer {
+    uint32 version                       = 1;
+    string authorizationContextID        = 2;
+    string orderID                       = 3;
+    string attemptID                     = 4;
+    string participantPeerID             = 5;
+    string participantRole               = 6;
+    string railID                        = 7;
+    string purpose                       = 8;
+    bytes publicKey                      = 9;
+    bytes signature                      = 10;
+    string expectedModeratorPeerID       = 11;
+    string amountAtomic                  = 12;
+    string moderatorPayoutAddress        = 13;
+    string moderatorFeeAmount            = 14;
+    uint32 escrowTimeoutHours             = 15;
+    string keyAlgorithm                   = 16;
+    int64 escrowUnlockUnix                = 17;
+    string buyerRefundAddress             = 18;
+}
+
+// SettlementAuthorization carries the seller-frozen canonical public
+// authorization snapshot. The nested value is canonical JSON so Core has one
+// validation and hashing implementation rather than a second protobuf model.
+message SettlementAuthorization {
+    uint32 version                       = 1;
+    string orderID                       = 2;
+    string attemptID                     = 3;
+    bytes authorization                  = 4;
+}
+
+// SettlementFundingBasisProposal carries the buyer-authored, non-actionable
+// quote snapshot to the seller before seller acceptance and authorization.
+message SettlementFundingBasisProposal {
+    uint32 version                       = 1;
+    string orderID                       = 2;
+    string attemptID                     = 3;
+    bytes fundingBasis                   = 4;
+}
+
+message PaymentFinalized {
+    google.protobuf.Timestamp timestamp = 1;
+}
+
+// RWA 资金锁定消息（确认交易模式）
+// 买家付款后资金锁定在合约中，等待卖家确认
+message PaymentLocked {
+    string transactionHash              = 1;  // 锁定交易哈希
+    string amount                       = 2;  // 锁定金额
+    string coin                         = 3;  // 支付币种
+    string paymentTokenAddress          = 4;  // 支付代币合约地址
+    uint64 lockedAt                     = 5;  // 锁定时间戳（Unix秒）
+    uint64 expiresAt                    = 6;  // 过期时间戳（Unix秒）
+    string buyerReceiveAddress          = 7;  // 买家接收 RWA Token 的地址
+    string universalSwapAddress         = 8;  // UniversalSwap 合约地址
+    google.protobuf.Timestamp timestamp = 9;
+}
+
+message EscrowRelease {
+    repeated Signature escrowSignatures = 1;
+    repeated Outpoint outpoints         = 2;
+    string toAddress                    = 3;
+    string toAmount                     = 4;
+    string platformAddress              = 5;
+    string platformAmount               = 6;
+    string transactionFee               = 7;
+    string txid                         = 8;
+    // Seller-signed affiliate split for backend-managed Safe settlement.
+    // Amount uses the same minimal unit as toAmount and is deducted from it.
+    string affiliateAddress             = 9;
+    string affiliateAmount              = 10;
+}
+
+message Signature {
+    bytes from      = 1;
+    bytes signature = 2;
+    uint32 index    = 3;
+}
+
+message ShipmentList {
+    repeated Message messages = 1;
+
+    message Message {
+        OrderShipment shipmentMessage = 1;
+        bytes signature               = 2;
+    }
+}
+
+message RefundList {
+    repeated Message messages = 1;
+
+    message Message {
+        Refund refundMessage = 1;
+        bytes signature      = 2;
+    }
+}
+
+message Contract {
+    string OrderID = 1;
+    string Role    = 2;
+
+    OrderOpen orderOpen = 3;
+    bool orderOpenAcked = 4;
+
+    OrderDecline orderDecline = 5;
+    bool orderDeclineAcked    = 6;
+
+    OrderCancel orderCancel = 7;
+    bool orderCancelAcked   = 8;
+
+    OrderConfirmation orderConfirmation = 9;
+    bool orderConfirmationAcked         = 10;
+
+    OrderComplete orderComplete = 11;
+    bool orderCompleteAcked     = 12;
+
+    DisputeOpen disputeOpen         = 13;
+    bool disputeOpenOtherPartyAcked = 14;
+    bool disputeOpenModeratorAcked  = 15;
+
+    DisputeClose disputeClose = 16;
+    bool disputeCloseAcked    = 17;
+
+    DisputeUpdate disputeUpdate = 18;
+    bool disputeUpdateAcked     = 19;
+
+    DisputeAccept disputeAccept = 20;
+    bool disputeAcceptAcked     = 21;
+
+    PaymentFinalized paymentFinalized = 22;
+    bool paymentFinalizedAcked        = 23;
+
+    repeated OrderShipment orderShipments = 24;
+    bool shipmentsAcked                = 25;
+
+    repeated Refund refunds = 26;
+    bool refundsAcked  = 27;
+
+    PaymentSent paymentSent = 28;
+    bool paymentSentAcked       = 29;
+
+    // RWA 资金锁定（确认交易模式）
+    PaymentLocked paymentLocked = 33;
+    bool paymentLockedAcked     = 34;
+
+    OrderList parkedMessages  = 30;
+    OrderList erroredMessages = 31;
+
+    repeated Transaction transactions = 32;
+
+    message Transaction {
+        string txid                         = 1;
+        bytes fromID                        = 2;
+        string value                        = 3;
+        uint64 height                       = 4;
+        google.protobuf.Timestamp timestamp = 5;
+    }
+}
+
+message Case {
+    string OrderID                                 = 1;
+    Contract buyerContract                         = 2;
+    Contract vendorContract                        = 3;
+    repeated string buyerContractValidationErrors  = 4;
+    repeated string vendorContractValidationErrors = 5;
+    DisputeOpen disputeOpen                        = 6;
+    DisputeClose disputeClose                      = 7;
+    string state                                   = 8;
+    bool read                                      = 9;
+	uint64 unreadChatMessages                      = 10;
+}

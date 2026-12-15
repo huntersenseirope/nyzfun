@@ -1,0 +1,15 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+package database
+
+import (
+	pkgdb "github.com/mobazha/mobazha/pkg/database"
+	"github.com/mobazha/mobazha/pkg/models"
+)
+
+// MigrateSettlementActionModels creates/updates backend-submitted settlement
+// action projection tables.
+func MigrateSettlementActionModels(db pkgdb.Database) error {
+	return db.Update(func(tx pkgdb.Tx) error {
+		return tx.Migrate(&models.SettlementAction{})
+	})
+}

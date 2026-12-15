@@ -1,0 +1,26 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+package api
+
+import (
+	"os"
+
+	"github.com/mobazha/mobazha/pkg/deploy"
+)
+
+// detectDeploymentMode returns the configured distribution before inspecting
+// the standalone process environment.
+func detectDeploymentMode() string {
+	switch deploy.GetProcessMode() {
+	case deploy.SaaS:
+		return "saas"
+	case deploy.Sovereign:
+		return "sovereign"
+	}
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return "docker"
+	}
+	if os.Getenv("DOCKER_CONTAINER") == "true" {
+		return "docker"
+	}
+	return "native"
+}

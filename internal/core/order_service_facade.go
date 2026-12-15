@@ -1,0 +1,50 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+package core
+
+import (
+	"context"
+	"strings"
+
+	"github.com/mobazha/mobazha/internal/core/order"
+	corepayment "github.com/mobazha/mobazha/internal/core/payment"
+	"github.com/mobazha/mobazha/internal/core/settlement"
+	"github.com/mobazha/mobazha/pkg/models"
+	paypkg "github.com/mobazha/mobazha/pkg/payment"
+	iwallet "github.com/mobazha/mobazha/pkg/wallet-interface"
+)
+
+// orderServiceFacade composes OrderAppService + PaymentAppService + SettlementService
+// to satisfy contracts.OrderService. Most methods are promoted from the embedded
+// OrderAppService; bridged methods are defined explicitly below.
+type orderServiceFacade struct {
+	*order.OrderAppService
+	payment    *corepayment.PaymentAppService
+	settlement *settlement.SettlementService
+}
+
+func (f *orderServiceFacade) GetOrderInfo(orderID models.OrderID, coinType iwallet.CoinType) (*models.OrderInfo, error) {
+	return f.payment.GetOrderInfo(orderID, coinType)
+}
+
+// GetConfirmOrderInstructions bridges the legacy client-signed confirm flow.
+// backend-managed EVM callers should use ExecuteSettlementAction instead.
+func (f *orderServiceFacade) GetConfirmOrderInstructions(orderID models.OrderID, initiatorAddress string, payoutAddress string) (coinType iwallet.CoinType, instructions any, err error) {
+	return f.settlement.GetConfirmOrderInstructions(orderID, initiatorAddress, payoutAddress)
+}
+
+// ExecuteSettlementAction is the default settlement surface for backend-
+// submitted routes such as backend-managed EVM.
+func (f *orderServiceFacade) ExecuteSettlementAction(ctx context.Context, action string, orderID models.OrderID, payoutAddr string) (*paypkg.ActionResult, iwallet.CoinType, error) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "complete":
+		return f.OrderAppService.ExecuteSettlementCompleteAction(ctx, orderID)
+	case "dispute_release":
+		return f.OrderAppService.ExecuteSettlementDisputeReleaseAction(ctx, orderID)
+	default:
+		return f.settlement.ExecuteSettlementAction(ctx, action, orderID, payoutAddr)
+	}
+}
+
+func (f *orderServiceFacade) GetSettlementActionStatus(ctx context.Context, action string, orderID models.OrderID, actionID string) (*paypkg.ActionStatus, iwallet.CoinType, error) {
+	return f.settlement.GetSettlementActionStatus(ctx, action, orderID, actionID)
+}

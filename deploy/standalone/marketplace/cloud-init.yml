@@ -1,0 +1,68 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+#cloud-config
+# Mobazha Standalone Store — Cloud-Init for VPS Marketplace Images
+#
+# Pre-installs Docker, docker-compose, and Mobazha files.
+# On first boot, the user only needs to:
+#   1. SSH into the server
+#   2. Run: sudo mobazha-setup
+#   - OR -
+#   Run the token install: curl -sSL https://get.mobazha.org/standalone | sudo bash -s -- <token>
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - curl
+  - jq
+  - ca-certificates
+  - gnupg
+  - lsb-release
+
+runcmd:
+  # Install Docker
+  - curl -fsSL https://get.docker.com | sh
+  - systemctl enable --now docker
+
+  # Install Docker Compose plugin
+  - apt-get install -qq -y docker-compose-plugin
+
+  # Download Mobazha files
+  - mkdir -p /opt/mobazha
+  - curl -sSL https://raw.githubusercontent.com/mobazha/mobazha/main/deploy/standalone/docker-compose.yml -o /opt/mobazha/docker-compose.yml
+  - curl -sSL https://raw.githubusercontent.com/mobazha/mobazha/main/deploy/standalone/.env.example -o /opt/mobazha/.env.example
+  - curl -sSL https://raw.githubusercontent.com/mobazha/mobazha/main/deploy/standalone/install.sh -o /opt/mobazha/install.sh
+  - chmod +x /opt/mobazha/install.sh
+
+  # Create setup wrapper
+  - |
+    cat > /usr/local/bin/mobazha-setup <<'SCRIPT'
+    #!/bin/bash
+    echo "======================================"
+    echo "  Mobazha Standalone Store Setup"
+    echo "======================================"
+    echo ""
+    echo "Starting Mobazha installation..."
+    echo ""
+    cd /opt/mobazha && bash install.sh
+    SCRIPT
+  - chmod +x /usr/local/bin/mobazha-setup
+
+  # Pre-pull the Docker image
+  - docker pull ghcr.io/mobazha/standalone:stable || true
+
+  # Set MOTD
+  - |
+    cat > /etc/update-motd.d/99-mobazha <<'MOTD'
+    #!/bin/sh
+    echo ""
+    echo "  ╔══════════════════════════════════════════╗"
+    echo "  ║   Mobazha Standalone Store               ║"
+    echo "  ║                                          ║"
+    echo "  ║   Run 'mobazha-setup' to get started     ║"
+    echo "  ╚══════════════════════════════════════════╝"
+    echo ""
+    MOTD
+  - chmod +x /etc/update-motd.d/99-mobazha
+
+final_message: "Mobazha Standalone Store image ready. Run 'mobazha-setup' to configure."
